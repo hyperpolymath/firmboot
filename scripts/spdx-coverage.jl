@@ -31,7 +31,7 @@ using TOML
 
 # REUSE-IgnoreStart
 const LICENSE_TAG = r"SPDX-License-Identifier:[ \t]*([^\r\n]*)"
-const COPYRIGHT_TAG = r"(?:SPDX-(?:File|Snippet)CopyrightText:|Copyright[ \t]*\([cC]\)|©)[ \t]*\S"
+const COPYRIGHT_TAG = r"(?:SPDX-(?:File|Snippet)CopyrightText:|Copyright(?:[ \t]*\([cC]\))?|©)[ \t]*\S"
 # REUSE-IgnoreEnd
 
 # --- helpers ---------------------------------------------------------------
@@ -48,25 +48,48 @@ function text_of(path)
     return strip_ignored(s)
 end
 
-# License ids in an SPDX expression: drop operators and WITH-exceptions, trailing '+'.
+# Licence and exception ids in an SPDX expression. Throws ArgumentError when the
+# expression is malformed. Grammar: expr := term (("AND"|"OR") term)*,
+# term := "(" expr ")" | id ["+"] ["WITH" id]. Exception ids are returned too,
+# because each one needs its own text in LICENSES/.
 function license_ids(expr::AbstractString)
+    toks = [m.match for m in eachmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]*\+?|\(|\)|\S", expr)]
+    isempty(toks) && throw(ArgumentError("empty licence expression"))
     ids = String[]
-    skip_next = false
-    for m in eachmatch(r"[A-Za-z0-9][A-Za-z0-9.+\-]*|\(|\)", expr)
-        tok = m.match
-        (tok == "(" || tok == ")") && continue
-        up = uppercase(tok)
-        if skip_next
-            skip_next = false
-            continue
+    pos = 1
+    peek() = pos <= length(toks) ? toks[pos] : nothing
+    isid(t) = t !== nothing && occursin(r"^[A-Za-z0-9][A-Za-z0-9.\-]*\+?$", t) &&
+              !(uppercase(t) in ("AND", "OR", "WITH"))
+    function expression()
+        term()
+        while peek() !== nothing && uppercase(peek()) in ("AND", "OR")
+            pos += 1
+            term()
         end
-        if up == "WITH"
-            skip_next = true
-            continue
-        end
-        up in ("AND", "OR") && continue
-        push!(ids, endswith(tok, "+") ? tok[1:end-1] : tok)
     end
+    function term()
+        t = peek()
+        if t == "("
+            pos += 1
+            expression()
+            peek() == ")" || throw(ArgumentError("unbalanced parentheses in `$expr`"))
+            pos += 1
+        elseif isid(t)
+            pos += 1
+            push!(ids, endswith(t, "+") ? t[1:end-1] : t)
+            if peek() !== nothing && uppercase(peek()) == "WITH"
+                pos += 1
+                e = peek()
+                (isid(e) && !endswith(e, "+")) || throw(ArgumentError("WITH needs an exception id in `$expr`"))
+                pos += 1
+                push!(ids, e)
+            end
+        else
+            throw(ArgumentError("expected a licence id in `$expr`"))
+        end
+    end
+    expression()
+    pos > length(toks) || throw(ArgumentError("unexpected `$(toks[pos])` in `$expr`"))
     return ids
 end
 
@@ -76,10 +99,15 @@ struct Info
 end
 Info() = Info(String[], false)
 
-function tags_in(text::AbstractString)
+function tags_in(text::AbstractString, problems = String[], where_ = "")
     lic = String[]
     for m in eachmatch(LICENSE_TAG, text)
-        append!(lic, license_ids(m.captures[1]))
+        try
+            append!(lic, license_ids(m.captures[1]))
+        catch e
+            e isa ArgumentError || rethrow()
+            push!(problems, "invalid licence expression" * (isempty(where_) ? "" : " in $where_") * ": " * e.msg)
+        end
     end
     return Info(unique(lic), occursin(COPYRIGHT_TAG, text))
 end
@@ -141,9 +169,14 @@ function load_annotations(root, problems)
         isempty(pats) && push!(problems, "REUSE.toml annotation $k has no `path`")
         lic = String[]
         for e in as_list(get(a, "SPDX-License-Identifier", nothing))
-            append!(lic, license_ids(e))
+            try
+                append!(lic, license_ids(e))
+            catch err
+                err isa ArgumentError || rethrow()
+                push!(problems, "REUSE.toml annotation $k: invalid licence expression: " * err.msg)
+            end
         end
-        cp = !isempty(as_list(get(a, "SPDX-FileCopyrightText", nothing)))
+        cp = any(t -> !isempty(strip(t)), as_list(get(a, "SPDX-FileCopyrightText", nothing)))
         prec = String(get(a, "precedence", "closest"))
         prec in ("closest", "aggregate", "override") ||
             push!(problems, "REUSE.toml annotation $k: unknown precedence `$prec`")
@@ -155,8 +188,7 @@ end
 function is_skipped(rel)
     segs = split(rel, '/')
     "LICENSES" in segs[1:end-1] && return true
-    startswith(segs[end], "LICENSE") && return true
-    startswith(segs[end], "COPYING") && return true
+    occursin(r"^(?:LICEN[CS]E|COPYING)(?:[.\-].*)?$", segs[end]) && return true
     segs[end] == "REUSE.toml" && return true
     endswith(segs[end], ".license") && return true
     return false
@@ -179,13 +211,17 @@ function lint(root::AbstractString, files::Vector{String})
         is_skipped(rel) && continue
         startswith(rel, ".reuse/") && continue
         full = joinpath(root, rel)
+        islink(full) && continue
         isfile(full) || continue
         filesize(full) == 0 && continue
         checked += 1
-        own = tags_in(text_of(full))
         sidecar = joinpath(root, rel * ".license")
-        isfile(sidecar) && (own = merge_info(own, tags_in(text_of(sidecar))))
-        matched = [a for a in anns if any(re -> occursin(re, rel), a.patterns)]
+        # A .license sidecar replaces the file's own information (it is not merged).
+        own = isfile(sidecar) ? tags_in(text_of(sidecar), problems, rel * ".license") :
+                                tags_in(text_of(full), problems, rel)
+        # Only the last matching annotation applies.
+        last_ann = findlast(a -> any(re -> occursin(re, rel), a.patterns), anns)
+        matched = last_ann === nothing ? Annotation[] : [anns[last_ann]]
         info = own
         for a in matched
             if a.precedence == "override"
@@ -207,7 +243,9 @@ function lint(root::AbstractString, files::Vector{String})
     ldir = joinpath(root, "LICENSES")
     if isdir(ldir)
         for name in readdir(ldir)
-            if endswith(name, ".txt")
+            if endswith(name, ".txt") && !isfile(joinpath(ldir, name))
+                push!(problems, "LICENSES/$name is not a regular file")
+            elseif endswith(name, ".txt")
                 push!(present, name[1:end-4])
             else
                 push!(problems, "LICENSES/$name has no .txt extension")
@@ -271,6 +309,21 @@ function self_test()
         w(d, "lib/y.ex", "defmodule Y do end\n"); w(d, "test/y.exs", "x\n")), false, "test/y.exs")
     case("unparsable REUSE.toml is rejected", d -> (lic(d, "MPL-2.0"); w(d, "a.sh", hdr); w(d, "REUSE.toml", "version = \n")), false, "does not parse")
     case("nested REUSE.toml is rejected", d -> (lic(d, "MPL-2.0"); w(d, "a.sh", hdr); w(d, "sub/REUSE.toml", "version = 1\n")), false, "nested REUSE.toml")
+    case("plain Copyright notice is accepted", d -> (lic(d, "MPL-2.0"); w(d, "a.sh", "# SPDX-License-Identifier: MPL-2.0\n# Copyright 2026 A\n")), true)
+    case("LICENSE_CHECK.zig is not exempt", d -> (lic(d, "MPL-2.0"); w(d, "a.sh", hdr); w(d, "LICENSE_CHECK.zig", "const x = 1;\n")), false, "LICENSE_CHECK.zig")
+    case("LICENCE and COPYING.md are exempt", d -> (lic(d, "MPL-2.0"); w(d, "a.sh", hdr); w(d, "LICENCE", "t\n"); w(d, "COPYING.md", "t\n")), true)
+    case("incomplete expression is rejected", d -> (lic(d, "MPL-2.0"); w(d, "a.sh", "# SPDX-License-Identifier: MPL-2.0 OR\n# SPDX-FileCopyrightText: 2026 A\n")), false, "invalid licence expression")
+    case("compound expression needs both texts", d -> (lic(d, "MPL-2.0"); w(d, "a.sh", "# SPDX-License-Identifier: (MPL-2.0 OR MIT)\n# SPDX-FileCopyrightText: 2026 A\n")), false, "LICENSES/MIT.txt is missing")
+    case("exception text is required", d -> (lic(d, "GPL-3.0-or-later"); w(d, "a.sh", "# SPDX-License-Identifier: GPL-3.0-or-later WITH GCC-exception-3.1\n# SPDX-FileCopyrightText: 2026 A\n")), false, "LICENSES/GCC-exception-3.1.txt is missing")
+    case("exception text is accepted", d -> (lic(d, "GPL-3.0-or-later"); lic(d, "GCC-exception-3.1"); w(d, "a.sh", "# SPDX-License-Identifier: GPL-3.0-or-later WITH GCC-exception-3.1\n# SPDX-FileCopyrightText: 2026 A\n")), true)
+    case("sidecar replaces in-file licence", d -> (lic(d, "MIT"); w(d, "a.sh", hdr); w(d, "a.sh.license", "SPDX-License-Identifier: MIT\nSPDX-FileCopyrightText: 2026 A\n")), true)
+    case("empty annotation copyright is rejected", d -> (lic(d, "MPL-2.0");
+        w(d, "REUSE.toml", "version = 1\n[[annotations]]\npath = \"lib/**\"\nSPDX-FileCopyrightText = \"\"\nSPDX-License-Identifier = \"MPL-2.0\"\n");
+        w(d, "lib/y.ex", "x\n")), false, "missing copyright information: lib/y.ex")
+    case("only the last matching annotation applies", d -> (lic(d, "MPL-2.0");
+        w(d, "REUSE.toml", "version = 1\n[[annotations]]\npath = \"**\"\nSPDX-FileCopyrightText = \"2026 A\"\nSPDX-License-Identifier = \"MPL-2.0\"\n[[annotations]]\npath = \"lib/**\"\nSPDX-License-Identifier = \"MPL-2.0\"\n");
+        w(d, "lib/y.ex", "x\n")), false, "missing copyright information: lib/y.ex")
+    case("a directory named like a licence text is rejected", d -> (mkpath(joinpath(d, "LICENSES", "MPL-2.0.txt")); w(d, "a.sh", hdr)), false, "not a regular file")
     return self_fails
 end
 # REUSE-IgnoreEnd
