@@ -130,12 +130,20 @@ jobs:
     timeout-minutes: 10
     container: debian:13-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc4017c709b6259bc132
     steps:
-      - name: Install pinned REUSE validator
+      - name: Install the tools the coverage check needs
         run: |
           apt-get update
-          apt-get install --no-install-recommends -y ca-certificates git reuse=5.0.2-1
+          apt-get install --no-install-recommends -y ca-certificates curl git
+      - name: Install the checksum-pinned Julia release
+        run: |
+          curl -fsSL --proto '=https' --tlsv1.2 https://julialang-s3.julialang.org/bin/linux/x64/1.11/julia-1.11.5-linux-x86_64.tar.gz -o /tmp/julia.tar.gz
+          echo '723e878c642220cc0251a0e13758c059a389cadc7f01376feaf1ea7388fe8f9c  /tmp/julia.tar.gz' | sha256sum --check --strict
+          tar -xf /tmp/julia.tar.gz -C /tmp
+          echo "/tmp/julia-1.11.5/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v6.0.3
         with:
           persist-credentials: false
       - name: Validate complete licence and copyright coverage
-        run: reuse lint
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          julia scripts/spdx-coverage.jl --self-test
