@@ -50,6 +50,8 @@ jobs:
           persist-credentials: false
       - name: Recheck proofs, rejection controls, runtime and observed agreement
         run: julia proofs/agda/verify.jl --ci
+      - name: Exercise live preparation-worker retirement and succession
+        run: mix run -e 'Firmboot.LiveExperiment.run()'
       - name: Exercise water-warning continuity and acknowledgement scenarios
         run: mix run -e 'Firmboot.WaterLeak.Experiment.run()'
       - name: Exercise journal recovery, gaps and measured resource use
