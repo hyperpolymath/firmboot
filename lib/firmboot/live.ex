@@ -60,19 +60,17 @@ defmodule Firmboot.Live do
   defp public_status(state) do
     %{
       state
-      | attempt:
-          if(state.attempt,
-            do: Map.take(state.attempt, [:phase, :remaining, :deadline_ms]),
-            else: nil
-          ),
-        retiring: if(state.retiring, do: :retiring, else: nil),
-        last_outcome:
-          if(state.last_outcome,
-            do: Map.take(state.last_outcome, [:outcome, :after_seq]),
-            else: nil
-          )
+      | attempt: public_attempt(state.attempt),
+        retiring: if(state.retiring, do: :retiring),
+        last_outcome: public_outcome(state.last_outcome)
     }
   end
+
+  defp public_attempt(nil), do: nil
+  defp public_attempt(attempt), do: Map.take(attempt, [:phase, :remaining, :deadline_ms])
+
+  defp public_outcome(nil), do: nil
+  defp public_outcome(outcome), do: Map.take(outcome, [:outcome, :after_seq])
 
   def handle_call({:sample, seq, value}, _from, state) do
     state = expire_if_due(state)
