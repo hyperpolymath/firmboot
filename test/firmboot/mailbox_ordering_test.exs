@@ -383,9 +383,11 @@ defmodule Firmboot.MailboxOrderingTest do
     assert_receive {:worker_started, worker}
     # Test-only state access to obtain the capabilities; status/1
     # deliberately exposes neither monitor nor worker pid.
-    %{attempt: %{monitor: monitor, worker: ^worker}} = :sys.get_state(pid)
+    # The attempt handle is the prepare guardian, not the worker pid.
+    %{attempt: %{monitor: monitor, worker: guardian}} = :sys.get_state(pid)
+    assert guardian != worker
 
-    send(pid, {:DOWN, monitor, :process, worker, :normal})
+    send(pid, {:DOWN, monitor, :process, guardian, :normal})
 
     # The attempt retires as worker_failed, the real worker is never
     # killed because its handle was discarded, and a successor is

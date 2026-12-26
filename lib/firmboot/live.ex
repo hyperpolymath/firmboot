@@ -37,6 +37,19 @@ defmodule Firmboot.Live do
   legitimate nondeterministic outcomes. The abstract contract must allow
   both; the outcome receipt pins which one happened.
 
+  Effect discipline: `prepare` is a trusted, cooperative closure, not
+  sandboxed code. It runs under `Firmboot.PrepareGuardian`, which
+  traces the worker's process tree (`:procs` + `:set_on_spawn`) and
+  reaps every tracked descendant before forwarding a prepared result,
+  before the retiring slot clears, and therefore before a successor
+  is admitted or the outcome receipt is delivered. `cancel/2`
+  returning `:ok` means retirement was accepted, not that effects
+  have ceased; the outcome receipt is the cessation acknowledgement
+  for the tracked tree. This does not roll back writes to shared
+  state (public ETS, named processes, files, ports that daemonise)
+  and does not contain a hostile closure, which has full BEAM powers
+  in this VM. See `docs/effect-discipline.md` for the exact boundary.
+
   Call timeout policy: `sample/3`, `update/3` and `cancel/2` wait
   indefinitely (`:infinity`). A finite `GenServer.call` timeout does not
   retract a queued request: the caller would exit believing the work
@@ -61,7 +74,7 @@ defmodule Firmboot.Live do
   however long its messages queued.
   """
   use GenServer
-  alias Firmboot.{Model, Update}
+  alias Firmboot.{Model, PrepareGuardian, Update}
 
   def start_link(options \\ []), do: GenServer.start_link(__MODULE__, options)
 
@@ -147,20 +160,11 @@ defmodule Firmboot.Live do
       owner = self()
       deadline_ms = System.monotonic_time(:millisecond) + state.timeout_ms
 
-      {worker, monitor} =
-        :erlang.spawn_opt(
-          fn ->
-            result =
-              try do
-                prepare.()
-              catch
-                _kind, _reason -> :failed
-              end
-
-            send(owner, {:firmboot_prepared, token, result})
-          end,
-          [:link, :monitor]
-        )
+      # The attempt's `worker` handle is the guardian, not the process
+      # running `prepare`: the guardian owns and reaps the worker's
+      # whole tracked process tree, and its DOWN is the cessation
+      # acknowledgement the retiring slot waits for.
+      {worker, monitor} = PrepareGuardian.start(owner, token, prepare)
 
       timer_delay = max(0, deadline_ms - System.monotonic_time(:millisecond))
       timer = Process.send_after(self(), {:firmboot_timeout, token}, timer_delay)
@@ -213,6 +217,14 @@ defmodule Firmboot.Live do
   def handle_info({:firmboot_timeout, token}, %{attempt: %{token: token}} = state),
     do: {:noreply, retire(state, :wall_timeout)}
 
+  # The guardian forwards this only after reaping the worker's tracked
+  # tree, so retiring here waits only for the guardian's own DOWN.
+  def handle_info(
+        {:firmboot_worker_failed, token},
+        %{attempt: %{token: token, phase: :preparing}} = state
+      ),
+      do: {:noreply, retire(state, :worker_failed)}
+
   # Both monitor and worker pid must match: a forged DOWN with a leaked
   # monitor but wrong pid falls through to the catch-all and changes
   # nothing, so the real worker handle is never discarded while it runs.
@@ -228,11 +240,16 @@ defmodule Firmboot.Live do
     end
   end
 
+  # The guardian's DOWN is the cessation acknowledgement: the tracked
+  # preparation tree is dead. Only now may a successor be admitted
+  # and the outcome receipt be delivered.
   def handle_info(
         {:DOWN, monitor, :process, worker, _reason},
-        %{retiring: %{monitor: monitor, worker: worker}} = state
-      ),
-      do: {:noreply, %{state | retiring: nil}}
+        %{retiring: %{monitor: monitor, worker: worker} = retiring} = state
+      ) do
+    deliver_receipt(retiring[:receipt])
+    {:noreply, %{state | retiring: nil}}
+  end
 
   # Retired tokens, duplicate replies, late timer messages and worker link exits
   # cannot change ownership or release another attempt's candidate.
@@ -247,7 +264,7 @@ defmodule Firmboot.Live do
 
     if state.retiring do
       Process.demonitor(state.retiring.monitor, [:flush])
-      Process.exit(state.retiring.worker, :kill)
+      send(state.retiring.worker, {:firmboot_retire, state.retiring.token})
     end
 
     :ok
@@ -278,27 +295,53 @@ defmodule Firmboot.Live do
 
   # Every resolution path funnels through retire/2 with the attempt still
   # present, and retire/2 clears it, so the receipt is sent exactly once.
+  # When a guardian is still alive the receipt is held in the retiring
+  # slot and delivered on its DOWN, so the receipt acknowledges
+  # cessation of the tracked preparation tree, not merely the decision
+  # to retire. When no guardian remains (ready phase, or the guardian
+  # itself died) the tree is already reaped or already unowned, and
+  # the receipt is delivered immediately.
   defp retire(%{attempt: attempt} = state, outcome) do
     cleanup(attempt)
+    receipt = {attempt[:notify], attempt.token, outcome, state.model.seq}
 
-    if is_pid(attempt[:notify]) do
-      send(attempt.notify, {:firmboot_outcome, attempt.token, outcome, state.model.seq})
-    end
+    retiring =
+      if attempt.monitor do
+        %{
+          worker: attempt.worker,
+          monitor: attempt.monitor,
+          token: attempt.token,
+          receipt: receipt
+        }
+      end
+
+    if retiring == nil, do: deliver_receipt(receipt)
 
     %{
       state
       | attempt: nil,
-        retiring: if(attempt.monitor, do: Map.take(attempt, [:worker, :monitor]), else: nil),
+        retiring: retiring,
         model: %{state.model | pending: nil},
         last_outcome: %{token: attempt.token, outcome: outcome, after_seq: state.model.seq}
     }
   end
 
+  defp deliver_receipt({notify, token, outcome, after_seq}) when is_pid(notify) do
+    send(notify, {:firmboot_outcome, token, outcome, after_seq})
+    :ok
+  end
+
+  defp deliver_receipt(_receipt), do: :ok
+
   defp cleanup(nil), do: :ok
 
+  # Ask the guardian to reap the tree; killing the guardian directly
+  # would orphan exactly the descendants this discipline exists to
+  # retire. The guardian also reaps on resident death, so terminate/2
+  # needs no stronger action.
   defp cleanup(attempt) do
     Process.cancel_timer(attempt.timer)
-    if attempt.worker, do: Process.exit(attempt.worker, :kill)
+    if attempt.worker, do: send(attempt.worker, {:firmboot_retire, attempt.token})
     :ok
   end
 

@@ -322,8 +322,11 @@ defmodule Firmboot.LiveTest do
     assert {:ok, token} = Live.update(pid, change(), blocked(self()))
     assert_receive {:worker_started, worker}
     # Test-only state access to obtain the monitor capability; status/1
-    # deliberately does not expose it.
-    %{attempt: %{monitor: monitor, worker: ^worker}} = :sys.get_state(pid)
+    # deliberately does not expose it. The attempt's worker handle is
+    # the prepare guardian, not the process running prepare itself.
+    %{attempt: %{monitor: monitor, worker: guardian}} = :sys.get_state(pid)
+    assert guardian != worker
+    assert Process.alive?(guardian)
 
     send(pid, {:DOWN, monitor, :process, self(), :normal})
 
@@ -339,6 +342,7 @@ defmodule Firmboot.LiveTest do
     assert_receive {:firmboot_outcome, ^token, :cancelled, 0}
     await_state(pid, &(&1.attempt == nil and &1.retiring == nil))
     refute Process.alive?(worker)
+    refute Process.alive?(guardian)
   end
 
   # A finite GenServer.call timeout does not retract a queued request, so
