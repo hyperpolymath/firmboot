@@ -309,6 +309,11 @@ defmodule Firmboot.Live do
   def handle_call({:attest, _token, _receipt}, _from, state),
     do: {:reply, {:error, :stale_attempt}, state}
 
+  def handle_call({:cancel, token}, _from, %{attempt: %{token: token}} = state),
+    do: {:reply, :ok, retire(state, :cancelled)}
+
+  def handle_call({:cancel, _token}, _from, state), do: {:reply, {:error, :stale_attempt}, state}
+
   defp verify_receipt(state, receipt) do
     if state.verifier_keys == nil do
       {:error, :verifier_not_configured}
@@ -358,11 +363,6 @@ defmodule Firmboot.Live do
     state = %{state | model: %{checked | pending: nil}, attempt: attempt} |> trim()
     {token, state}
   end
-
-  def handle_call({:cancel, token}, _from, %{attempt: %{token: token}} = state),
-    do: {:reply, :ok, retire(state, :cancelled)}
-
-  def handle_call({:cancel, _token}, _from, state), do: {:reply, {:error, :stale_attempt}, state}
 
   @impl true
   def handle_info(
