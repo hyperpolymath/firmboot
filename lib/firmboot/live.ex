@@ -63,6 +63,25 @@ defmodule Firmboot.Live do
   observation landed). `status/1` is read-only and retry-safe, so it
   keeps an explicit finite timeout.
 
+  Bridge binding: `update_attested/4` admits a candidate only under
+  a `Firmboot.VerifierReceipt` (64-byte BLAKE3 XOF digest, manifest
+  reference, nonce, strictness, verifier key identity, dual-signed
+  Ed448 + ML-DSA-87, both required, fail-closed if either algorithm
+  is unavailable). Warrant is not factive: the receipt does not
+  admit, the resident does, consuming the manifest nonce into a
+  bounded set (`nonce_limit`) and binding the digest into the
+  attempt. The guardian forwards the digest with its prepared
+  result; a prepared digest different from the admitted digest
+  retires the attempt as `:digest_mismatch`. A `:checked` receipt
+  may prepare (`:ready_checked`, pending not installed); activation
+  requires a second, `:attested` receipt for the same digest and
+  manifest reference via `attest/3`. The outcome receipt for an
+  attested attempt gains the digest as a fifth element. Digest,
+  nonce and manifest reference are capabilities like the token:
+  `status/1` exposes none of them. Leaked token plus leaked digest
+  can still forge prepared; that capability-secrecy residual is
+  named, not hidden. See `docs/bridge-binding.md`.
+
   Queueing precondition: the mailbox is unbounded and cross-sender
   ordering does not exist, so deadline *liveness* is conditional on
   bounded queueing delay ahead of the timeout, prepared and sample
@@ -74,7 +93,7 @@ defmodule Firmboot.Live do
   however long its messages queued.
   """
   use GenServer
-  alias Firmboot.{Model, PrepareGuardian, Update}
+  alias Firmboot.{Model, PrepareGuardian, Update, VerifierReceipt}
 
   def start_link(options \\ []), do: GenServer.start_link(__MODULE__, options)
 
@@ -88,18 +107,39 @@ defmodule Firmboot.Live do
       when is_function(prepare, 0),
       do: GenServer.call(server, {:update, update, prepare}, :infinity)
 
+  def update_attested(
+        server,
+        %Update{} = update,
+        %VerifierReceipt{} = receipt,
+        prepare \\ fn -> :ok end
+      )
+      when is_function(prepare, 0),
+      do: GenServer.call(server, {:update_attested, update, receipt, prepare}, :infinity)
+
+  def attest(server, token, %VerifierReceipt{} = receipt),
+    do: GenServer.call(server, {:attest, token, receipt}, :infinity)
+
   def cancel(server, token), do: GenServer.call(server, {:cancel, token}, :infinity)
   def status(server), do: GenServer.call(server, :status, @status_timeout_ms)
 
   @impl true
   def init(options) do
     options =
-      Keyword.validate!(options, model: [], wait_ticks: 32, timeout_ms: 5_000, trace_limit: 256)
+      Keyword.validate!(options,
+        model: [],
+        wait_ticks: 32,
+        timeout_ms: 5_000,
+        trace_limit: 256,
+        verifier: VerifierReceipt,
+        verifier_keys: nil,
+        nonce_limit: 1_024
+      )
 
-    unless Enum.all?([:wait_ticks, :timeout_ms, :trace_limit], fn key ->
+    unless Enum.all?([:wait_ticks, :timeout_ms, :trace_limit, :nonce_limit], fn key ->
              is_integer(options[key]) and options[key] > 0
            end) do
-      raise ArgumentError, "wait_ticks, timeout_ms and trace_limit must be positive integers"
+      raise ArgumentError,
+            "wait_ticks, timeout_ms, trace_limit and nonce_limit must be positive integers"
     end
 
     Process.flag(:trap_exit, true)
@@ -112,7 +152,11 @@ defmodule Firmboot.Live do
        last_outcome: nil,
        wait_ticks: options[:wait_ticks],
        timeout_ms: options[:timeout_ms],
-       trace_limit: options[:trace_limit]
+       trace_limit: options[:trace_limit],
+       verifier: options[:verifier],
+       verifier_keys: options[:verifier_keys],
+       nonce_limit: options[:nonce_limit],
+       consumed_nonces: []
      }}
   end
 
@@ -150,40 +194,169 @@ defmodule Firmboot.Live do
       when retiring != nil,
       do: {:reply, {:error, :busy}, state}
 
+  def handle_call(
+        {:update_attested, _update, _receipt, _prepare},
+        _from,
+        %{attempt: attempt} = state
+      )
+      when attempt != nil,
+      do: {:reply, {:error, :busy}, state}
+
+  def handle_call(
+        {:update_attested, _update, _receipt, _prepare},
+        _from,
+        %{retiring: retiring} = state
+      )
+      when retiring != nil,
+      do: {:reply, {:error, :busy}, state}
+
   def handle_call({:update, update, prepare}, {caller, _tag}, state) do
     checked = Model.request(state.model, update)
 
     if checked.pending == nil do
       {:reply, {:error, hd(checked.audit).reason}, trim(%{state | model: checked})}
     else
-      token = make_ref()
-      owner = self()
-      deadline_ms = System.monotonic_time(:millisecond) + state.timeout_ms
-
-      # The attempt's `worker` handle is the guardian, not the process
-      # running `prepare`: the guardian owns and reaps the worker's
-      # whole tracked process tree, and its DOWN is the cessation
-      # acknowledgement the retiring slot waits for.
-      {worker, monitor} = PrepareGuardian.start(owner, token, prepare)
-
-      timer_delay = max(0, deadline_ms - System.monotonic_time(:millisecond))
-      timer = Process.send_after(self(), {:firmboot_timeout, token}, timer_delay)
-
-      attempt = %{
-        token: token,
-        worker: worker,
-        monitor: monitor,
-        timer: timer,
-        deadline_ms: deadline_ms,
-        remaining: state.wait_ticks,
-        phase: :preparing,
-        staged: checked.pending,
-        notify: caller
-      }
-
-      state = %{state | model: %{checked | pending: nil}, attempt: attempt} |> trim()
+      {token, state} = start_attempt(state, checked, caller, prepare, nil)
       {:reply, {:ok, token}, state}
     end
+  end
+
+  # Admission is the resident's act, not the receipt's: shape, nonce
+  # freshness and both signatures are checked here, the nonce is
+  # consumed only on admission, and the digest is bound into the
+  # attempt beside the token.
+  def handle_call({:update_attested, update, receipt, prepare}, {caller, _tag}, state) do
+    checked = Model.request(state.model, update)
+
+    cond do
+      checked.pending == nil ->
+        {:reply, {:error, hd(checked.audit).reason}, trim(%{state | model: checked})}
+
+      receipt.nonce in state.consumed_nonces ->
+        {:reply, {:error, :nonce_replayed}, state}
+
+      true ->
+        case verify_receipt(state, receipt) do
+          :ok ->
+            binding = %{
+              digest: receipt.digest,
+              manifest_ref: receipt.manifest_ref,
+              strictness: receipt.strictness
+            }
+
+            state = consume_nonce(state, receipt.nonce)
+            {token, state} = start_attempt(state, checked, caller, prepare, binding)
+            {:reply, {:ok, token}, state}
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+        end
+    end
+  end
+
+  # Checked may prepare; Attested activates. The stronger receipt
+  # must name the same digest and manifest reference, carry a fresh
+  # nonce, and verify under both signatures.
+  def handle_call(
+        {:attest, token, receipt},
+        _from,
+        %{attempt: %{token: token} = attempt} = state
+      ) do
+    cond do
+      attempt[:digest] == nil ->
+        {:reply, {:error, :not_attested_attempt}, state}
+
+      receipt.strictness != :attested ->
+        {:reply, {:error, :not_attested}, state}
+
+      receipt.digest != attempt.digest ->
+        {:reply, {:error, :digest_mismatch}, state}
+
+      receipt.manifest_ref != attempt.manifest_ref ->
+        {:reply, {:error, :manifest_mismatch}, state}
+
+      receipt.nonce in state.consumed_nonces ->
+        {:reply, {:error, :nonce_replayed}, state}
+
+      attempt.phase not in [:preparing, :ready_checked] ->
+        {:reply, {:error, :stale_attempt}, state}
+
+      true ->
+        case verify_receipt(state, receipt) do
+          :ok ->
+            state = consume_nonce(state, receipt.nonce)
+            attempt = %{attempt | strictness: :attested}
+
+            state =
+              if attempt.phase == :ready_checked do
+                %{
+                  state
+                  | model: %{state.model | pending: attempt.staged},
+                    attempt: %{attempt | phase: :ready}
+                }
+              else
+                %{state | attempt: attempt}
+              end
+
+            {:reply, :ok, state}
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+        end
+    end
+  end
+
+  def handle_call({:attest, _token, _receipt}, _from, state),
+    do: {:reply, {:error, :stale_attempt}, state}
+
+  defp verify_receipt(state, receipt) do
+    if state.verifier_keys == nil do
+      {:error, :verifier_not_configured}
+    else
+      state.verifier.verify(receipt, state.verifier_keys)
+    end
+  end
+
+  # Bounded consumed set: oldest nonces are evicted past the limit,
+  # which prices memory against replay window. Named residual.
+  defp consume_nonce(state, nonce) do
+    consumed = Enum.take([nonce | state.consumed_nonces], state.nonce_limit)
+    %{state | consumed_nonces: consumed}
+  end
+
+  defp start_attempt(state, checked, caller, prepare, binding) do
+    token = make_ref()
+    owner = self()
+    deadline_ms = System.monotonic_time(:millisecond) + state.timeout_ms
+    digest = if binding, do: binding.digest
+
+    # The attempt's `worker` handle is the guardian, not the process
+    # running `prepare`: the guardian owns and reaps the worker's
+    # whole tracked process tree, and its DOWN is the cessation
+    # acknowledgement the retiring slot waits for.
+    {worker, monitor} = PrepareGuardian.start(owner, token, digest, prepare)
+
+    timer_delay = max(0, deadline_ms - System.monotonic_time(:millisecond))
+    timer = Process.send_after(self(), {:firmboot_timeout, token}, timer_delay)
+
+    attempt = %{
+      token: token,
+      worker: worker,
+      monitor: monitor,
+      timer: timer,
+      deadline_ms: deadline_ms,
+      remaining: state.wait_ticks,
+      phase: :preparing,
+      staged: checked.pending,
+      notify: caller,
+      digest: digest,
+      manifest_ref: if(binding, do: binding.manifest_ref),
+      strictness: if(binding, do: binding.strictness),
+      prepared_digest: nil
+    }
+
+    state = %{state | model: %{checked | pending: nil}, attempt: attempt} |> trim()
+    {token, state}
   end
 
   def handle_call({:cancel, token}, _from, %{attempt: %{token: token}} = state),
@@ -193,26 +366,34 @@ defmodule Firmboot.Live do
 
   @impl true
   def handle_info(
-        {:firmboot_prepared, token, :ok},
+        {:firmboot_prepared, token, digest, result},
         %{attempt: %{token: token, phase: :preparing} = attempt} = state
       ) do
-    if System.monotonic_time(:millisecond) >= attempt.deadline_ms do
-      {:noreply, retire(state, :wall_timeout)}
-    else
-      {:noreply,
-       %{
-         state
-         | model: %{state.model | pending: attempt.staged},
-           attempt: %{attempt | phase: :ready}
-       }}
+    cond do
+      attempt.digest != nil and digest != attempt.digest ->
+        {:noreply, retire(state, :digest_mismatch)}
+
+      result != :ok ->
+        {:noreply, retire(state, :preparation_failed)}
+
+      System.monotonic_time(:millisecond) >= attempt.deadline_ms ->
+        {:noreply, retire(state, :wall_timeout)}
+
+      attempt.strictness == :checked ->
+        # Checked may prepare: ready, but pending is not installed
+        # until an Attested receipt for the same digest arrives.
+        {:noreply,
+         %{state | attempt: %{attempt | phase: :ready_checked, prepared_digest: digest}}}
+
+      true ->
+        {:noreply,
+         %{
+           state
+           | model: %{state.model | pending: attempt.staged},
+             attempt: %{attempt | phase: :ready, prepared_digest: digest}
+         }}
     end
   end
-
-  def handle_info(
-        {:firmboot_prepared, token, _result},
-        %{attempt: %{token: token, phase: :preparing}} = state
-      ),
-      do: {:noreply, retire(state, :preparation_failed)}
 
   def handle_info({:firmboot_timeout, token}, %{attempt: %{token: token}} = state),
     do: {:noreply, retire(state, :wall_timeout)}
@@ -232,7 +413,7 @@ defmodule Firmboot.Live do
         {:DOWN, monitor, :process, worker, reason},
         %{attempt: %{monitor: monitor, worker: worker} = attempt} = state
       ) do
-    if reason == :normal and attempt.phase == :ready do
+    if reason == :normal and attempt.phase in [:ready, :ready_checked] do
       {:noreply, %{state | attempt: %{attempt | worker: nil, monitor: nil}}}
     else
       state = %{state | attempt: %{attempt | worker: nil, monitor: nil}}
@@ -282,6 +463,14 @@ defmodule Firmboot.Live do
 
   defp settle_tick(%{attempt: attempt} = state) do
     cond do
+      attempt.phase == :ready and state.model.pending == nil and
+          attempt.strictness == :checked ->
+        retire(state, :not_attested)
+
+      attempt.phase == :ready and state.model.pending == nil and
+        attempt.digest != nil and attempt.prepared_digest != attempt.digest ->
+        retire(state, :digest_mismatch)
+
       attempt.phase == :ready and state.model.pending == nil ->
         retire(state, hd(state.model.audit).kind)
 
@@ -303,7 +492,8 @@ defmodule Firmboot.Live do
   # the receipt is delivered immediately.
   defp retire(%{attempt: attempt} = state, outcome) do
     cleanup(attempt)
-    receipt = {attempt[:notify], attempt.token, outcome, state.model.seq}
+
+    receipt = {attempt[:notify], attempt.token, outcome, state.model.seq, attempt[:digest]}
 
     retiring =
       if attempt.monitor do
@@ -326,8 +516,13 @@ defmodule Firmboot.Live do
     }
   end
 
-  defp deliver_receipt({notify, token, outcome, after_seq}) when is_pid(notify) do
+  defp deliver_receipt({notify, token, outcome, after_seq, nil}) when is_pid(notify) do
     send(notify, {:firmboot_outcome, token, outcome, after_seq})
+    :ok
+  end
+
+  defp deliver_receipt({notify, token, outcome, after_seq, digest}) when is_pid(notify) do
+    send(notify, {:firmboot_outcome, token, outcome, after_seq, digest})
     :ok
   end
 
@@ -359,7 +554,9 @@ defmodule Firmboot.Live do
   end
 
   defp public_attempt(nil), do: nil
-  defp public_attempt(attempt), do: Map.take(attempt, [:phase, :remaining, :deadline_ms])
+
+  defp public_attempt(attempt),
+    do: Map.take(attempt, [:phase, :remaining, :deadline_ms, :strictness])
 
   defp public_outcome(nil), do: nil
   defp public_outcome(outcome), do: Map.take(outcome, [:outcome, :after_seq])
