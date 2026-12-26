@@ -78,8 +78,8 @@ defmodule Firmboot.MailboxOrderingTest do
       :sys.suspend(pid)
 
       try do
-        send(pid, {:firmboot_prepared, make_ref(), :ok})
-        send(pid, {:firmboot_prepared, make_ref(), :failed})
+        send(pid, {:firmboot_prepared, make_ref(), nil, :ok})
+        send(pid, {:firmboot_prepared, make_ref(), nil, :failed})
         send(pid, {:firmboot_timeout, make_ref()})
         send(pid, {:DOWN, make_ref(), :process, worker, :normal})
         send(pid, {:DOWN, make_ref(), :process, self(), :killed})
@@ -109,8 +109,8 @@ defmodule Firmboot.MailboxOrderingTest do
     :sys.suspend(pid)
 
     try do
-      send(pid, {:firmboot_prepared, token, :ok})
-      send(pid, {:firmboot_prepared, token, :failed})
+      send(pid, {:firmboot_prepared, token, nil, :ok})
+      send(pid, {:firmboot_prepared, token, nil, :failed})
       send(pid, {:firmboot_timeout, make_ref()})
       send(pid, {:EXIT, self(), :normal})
     after
@@ -345,7 +345,7 @@ defmodule Firmboot.MailboxOrderingTest do
 
     try do
       for _ <- 1..50 do
-        send(pid, {:firmboot_prepared, make_ref(), :ok})
+        send(pid, {:firmboot_prepared, make_ref(), nil, :ok})
         send(pid, {:firmboot_timeout, make_ref()})
         send(pid, {:DOWN, make_ref(), :process, self(), :normal})
         send(pid, {:EXIT, self(), :boom})
@@ -370,7 +370,7 @@ defmodule Firmboot.MailboxOrderingTest do
 
     # The worker has not prepared anything; token knowledge alone is
     # accepted as attempt ownership. This pins the trust assumption.
-    send(pid, {:firmboot_prepared, token, :ok})
+    send(pid, {:firmboot_prepared, token, nil, :ok})
     assert %{attempt: %{phase: :ready}} = Live.status(pid)
     assert Process.alive?(worker)
     assert {:ok, %{active_after: :v2}} = Live.sample(pid, 4, 0)

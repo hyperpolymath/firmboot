@@ -15,7 +15,9 @@ defmodule Firmboot.PrepareGuardian do
     * worker returns a result: the guardian kills every tracked
       descendant still alive, waits until the tracked set is empty
       and its trace mailbox is drained, and only then forwards
-      `{:firmboot_prepared, token, result}` to the resident. A
+      `{:firmboot_prepared, token, digest, result}` to the resident,
+      where `digest` is the admitted candidate digest bound at
+      admission (`nil` for a plain, unattested attempt). A
       candidate therefore cannot become ready while preparation
       helpers still act.
     * worker dies without a result: same reaping, then
@@ -50,11 +52,16 @@ defmodule Firmboot.PrepareGuardian do
   caller (the resident). Returns `{guardian_pid, monitor}` in the
   same shape the resident previously used for the worker itself.
   """
-  def start(owner, token, prepare) when is_pid(owner) and is_function(prepare, 0) do
-    :erlang.spawn_opt(fn -> run(owner, token, prepare) end, [:link, :monitor])
+  def start(owner, token, prepare) when is_pid(owner) and is_function(prepare, 0),
+    do: start(owner, token, nil, prepare)
+
+  def start(owner, token, digest, prepare)
+      when is_pid(owner) and is_function(prepare, 0) and
+             (is_nil(digest) or is_binary(digest)) do
+    :erlang.spawn_opt(fn -> run(owner, token, digest, prepare) end, [:link, :monitor])
   end
 
-  defp run(owner, token, prepare) do
+  defp run(owner, token, digest, prepare) do
     Process.flag(:trap_exit, true)
     owner_monitor = Process.monitor(owner)
     guardian = self()
@@ -87,6 +94,7 @@ defmodule Firmboot.PrepareGuardian do
       owner: owner,
       owner_monitor: owner_monitor,
       token: token,
+      digest: digest,
       worker: worker,
       worker_monitor: worker_monitor,
       live: MapSet.new([worker]),
@@ -180,9 +188,14 @@ defmodule Firmboot.PrepareGuardian do
 
   defp finish(state) do
     case state.pending do
-      {:prepared, result} -> send(state.owner, {:firmboot_prepared, state.token, result})
-      :worker_failed -> send(state.owner, {:firmboot_worker_failed, state.token})
-      _retire_or_owner_gone -> :ok
+      {:prepared, result} ->
+        send(state.owner, {:firmboot_prepared, state.token, state.digest, result})
+
+      :worker_failed ->
+        send(state.owner, {:firmboot_worker_failed, state.token})
+
+      _retire_or_owner_gone ->
+        :ok
     end
 
     :ok
