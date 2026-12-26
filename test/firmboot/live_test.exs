@@ -47,8 +47,10 @@ defmodule Firmboot.LiveTest do
     assert Enum.map(replies, & &1.frame.version) == List.duplicate(:v1, 6)
     assert Enum.count(replies, &(&1.event != nil)) == 1
 
-    assert %{attempt: nil, last_outcome: %{token: ^token, outcome: :tick_timeout, after_seq: 4}} =
+    assert %{attempt: nil, last_outcome: %{outcome: :tick_timeout, after_seq: 4}} =
              Live.status(pid)
+
+    _ = token
 
     assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}
     assert Process.alive?(pid)
@@ -102,7 +104,8 @@ defmodule Firmboot.LiveTest do
     send(pid, {:firmboot_prepared, old, :ok})
     send(pid, {:firmboot_timeout, old})
     assert {:error, :stale_attempt} == Live.cancel(pid, old)
-    assert %{attempt: %{token: ^current, phase: :preparing}} = Live.status(pid)
+    assert %{attempt: %{phase: :preparing}} = Live.status(pid)
+    _ = current
     assert {:ok, %{active_after: :v1}} = Live.sample(pid, 1, 0)
   end
 
@@ -267,5 +270,19 @@ defmodule Firmboot.LiveTest do
     assert {:ok, _new_token} = Live.update(pid, change(), blocked(self()))
     assert_receive {:worker_started, _successor}
     assert {:ok, _reply} = Live.sample(pid, 1, 0)
+  end
+
+  test "status does not expose the fencing token or worker handles" do
+    pid = runner()
+    assert {:ok, _token} = Live.update(pid, change(), blocked(self()))
+    assert_receive {:worker_started, _worker}
+
+    status = Live.status(pid)
+    assert %{attempt: %{phase: :preparing, remaining: _remaining}} = status
+    refute Map.has_key?(status.attempt, :token)
+    refute Map.has_key?(status.attempt, :worker)
+    refute Map.has_key?(status.attempt, :monitor)
+    refute Map.has_key?(status.attempt, :timer)
+    refute Map.has_key?(status.attempt, :staged)
   end
 end
