@@ -10,6 +10,15 @@ defmodule Firmboot.Live do
   Samples use an explicit source sequence and return their frame/event directly.
   Retained traces are bounded diagnostics, not a durable output journal. This is
   not a hard-real-time scheduler, a security sandbox, or arbitrary code loading.
+
+  The update caller is sent exactly one outcome receipt,
+  `{:firmboot_outcome, token, outcome, after_seq}`, when its attempt resolves
+  (activated, rejected, cancelled, preparation/worker failure, or tick/wall
+  timeout). The token is the one already returned by `update/3`, so the caller
+  can pin the receipt to its attempt instead of polling `status/1`, whose
+  redacted view deliberately cannot distinguish the outcome branches. Like the
+  other token-fenced messages, a receipt is only as trustworthy as token
+  secrecy: mailbox senders are not authenticated.
   """
   use GenServer
   alias Firmboot.{Model, Update}
@@ -84,7 +93,7 @@ defmodule Firmboot.Live do
       when retiring != nil,
       do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:update, update, prepare}, _from, state) do
+  def handle_call({:update, update, prepare}, {caller, _tag}, state) do
     checked = Model.request(state.model, update)
 
     if checked.pending == nil do
@@ -120,7 +129,8 @@ defmodule Firmboot.Live do
         deadline_ms: deadline_ms,
         remaining: state.wait_ticks,
         phase: :preparing,
-        staged: checked.pending
+        staged: checked.pending,
+        notify: caller
       }
 
       state = %{state | model: %{checked | pending: nil}, attempt: attempt} |> trim()
@@ -219,8 +229,14 @@ defmodule Firmboot.Live do
     end
   end
 
+  # Every resolution path funnels through retire/2 with the attempt still
+  # present, and retire/2 clears it, so the receipt is sent exactly once.
   defp retire(%{attempt: attempt} = state, outcome) do
     cleanup(attempt)
+
+    if is_pid(attempt[:notify]) do
+      send(attempt.notify, {:firmboot_outcome, attempt.token, outcome, state.model.seq})
+    end
 
     %{
       state
