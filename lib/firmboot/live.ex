@@ -36,20 +36,47 @@ defmodule Firmboot.Live do
   the deadline both resolutions, activated and wall_timeout, are
   legitimate nondeterministic outcomes. The abstract contract must allow
   both; the outcome receipt pins which one happened.
+
+  Call timeout policy: `sample/3`, `update/3` and `cancel/2` wait
+  indefinitely (`:infinity`). A finite `GenServer.call` timeout does not
+  retract a queued request: the caller would exit believing the work
+  failed while the resident later consumes the sample sequence, starts
+  the attempt (its token and outcome receipt going to a dead caller), or
+  applies the cancel. Waiting indefinitely makes the caller block under
+  mailbox backlog or suspension instead of diverging from resident
+  state; the call still exits if the resident dies. A caller that needs
+  its own deadline must impose it outside this API and reconcile on
+  retry (for a sample, `{:expected_sequence, _}` shows the queued
+  observation landed). `status/1` is read-only and retry-safe, so it
+  keeps an explicit finite timeout.
+
+  Queueing precondition: the mailbox is unbounded and cross-sender
+  ordering does not exist, so deadline *liveness* is conditional on
+  bounded queueing delay ahead of the timeout, prepared and sample
+  messages. A result prepared before the wall deadline can still be
+  dequeued after expiry and resolve as `:wall_timeout`; that
+  nondeterministic resolution is the contract, not a failure. Deadline
+  *safety* is unconditional: expiry is rechecked when a prepared result
+  or sample is dequeued, so no attempt activates after its deadline
+  however long its messages queued.
   """
   use GenServer
   alias Firmboot.{Model, Update}
 
   def start_link(options \\ []), do: GenServer.start_link(__MODULE__, options)
 
-  def sample(server, seq, value), do: GenServer.call(server, {:sample, seq, value})
+  # Read-only and retry-safe, unlike the state-changing calls below.
+  @status_timeout_ms 5_000
+
+  def sample(server, seq, value),
+    do: GenServer.call(server, {:sample, seq, value}, :infinity)
 
   def update(server, %Update{} = update, prepare \\ fn -> :ok end)
       when is_function(prepare, 0),
-      do: GenServer.call(server, {:update, update, prepare})
+      do: GenServer.call(server, {:update, update, prepare}, :infinity)
 
-  def cancel(server, token), do: GenServer.call(server, {:cancel, token})
-  def status(server), do: GenServer.call(server, :status)
+  def cancel(server, token), do: GenServer.call(server, {:cancel, token}, :infinity)
+  def status(server), do: GenServer.call(server, :status, @status_timeout_ms)
 
   @impl true
   def init(options) do

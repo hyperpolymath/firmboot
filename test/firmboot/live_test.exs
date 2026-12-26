@@ -340,4 +340,59 @@ defmodule Firmboot.LiveTest do
     await_state(pid, &(&1.attempt == nil and &1.retiring == nil))
     refute Process.alive?(worker)
   end
+
+  # A finite GenServer.call timeout does not retract a queued request, so
+  # the state-changing calls wait indefinitely rather than report failure
+  # for work that later lands. Suspending the resident queues real calls
+  # past the old 5 s default: sample/update/cancel callers must still be
+  # waiting, while the read-only, retry-safe status caller times out.
+  # Costs ~10.2 s of wall time; the module is async, so it overlaps the
+  # rest of the suite.
+  test "queued state-changing calls are not abandoned at the old five-second timeout" do
+    pid = runner(timeout_ms: 60_000)
+    parent = self()
+    :sys.suspend(pid)
+
+    sample_caller = spawn(fn -> send(parent, {:sample_reply, Live.sample(pid, 1, 1)}) end)
+
+    # The outcome receipt is delivered to the update caller, so that
+    # caller stays alive to forward it to the test process.
+    update_caller =
+      spawn(fn ->
+        send(parent, {:update_reply, Live.update(pid, change())})
+
+        receive do
+          {:firmboot_outcome, _token, _outcome, _after_seq} = receipt ->
+            send(parent, receipt)
+        end
+      end)
+
+    status_caller = spawn(fn -> send(parent, {:status_reply, Live.status(pid)}) end)
+    status_monitor = Process.monitor(status_caller)
+
+    Process.sleep(5_100)
+    assert Process.alive?(sample_caller)
+    assert Process.alive?(update_caller)
+    assert_receive {:DOWN, ^status_monitor, :process, ^status_caller, {:timeout, _}}, 1_000
+    refute_receive {:sample_reply, _reply}, 0
+    refute_receive {:update_reply, _reply}, 0
+
+    :sys.resume(pid)
+    assert_receive {:sample_reply, {:ok, %{frame: %{seq: 1}}}}, 1_000
+    assert_receive {:update_reply, {:ok, token}}, 1_000
+
+    # The queued sample landed exactly once: a retry is told the next
+    # sequence instead of silently consuming a second observation.
+    assert {:error, {:expected_sequence, 2}} = Live.sample(pid, 1, 1)
+
+    :sys.suspend(pid)
+    cancel_caller = spawn(fn -> send(parent, {:cancel_reply, Live.cancel(pid, token)}) end)
+    Process.sleep(5_100)
+    assert Process.alive?(cancel_caller)
+    refute_receive {:cancel_reply, _reply}, 0
+
+    :sys.resume(pid)
+    assert_receive {:cancel_reply, :ok}, 1_000
+    assert_receive {:firmboot_outcome, ^token, :cancelled, 1}, 1_000
+  end
 end
