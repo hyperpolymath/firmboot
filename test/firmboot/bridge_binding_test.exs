@@ -92,6 +92,13 @@ defmodule Firmboot.BridgeBindingTest do
 
   defp await_retired(pid), do: await_state(pid, &(&1.retiring == nil and &1.attempt == nil))
 
+  # Model clock: three priming samples put the next boundary sample
+  # in the activation position, as in the mailbox-ordering suite.
+  defp prime(pid) do
+    for seq <- 1..3, do: assert({:ok, _} = Live.sample(pid, seq, 0))
+    pid
+  end
+
   test "trace 1: substituted candidate digest retires, no activation, receipt pins digest" do
     pid = runner()
     assert {:ok, token} = Live.update_attested(pid, change(), receipt(), blocked(self()))
@@ -145,23 +152,21 @@ defmodule Firmboot.BridgeBindingTest do
   end
 
   test "trace 4b: forged prepared with leaked token and digest is the named residual" do
-    pid = runner()
+    pid = prime(runner())
     assert {:ok, token} = Live.update_attested(pid, change(), receipt(), blocked(self()))
     assert_receive {:worker_started, _worker}
     send(pid, {:firmboot_prepared, token, @digest, :ok})
     await_state(pid, &(&1.attempt != nil and &1.attempt.phase == :ready))
-    assert {:ok, %{active_after: :v1}} = Live.sample(pid, 1, 0)
-    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 2, 0)
-    assert_receive {:firmboot_outcome, ^token, :activated, 2, @digest}
+    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 4, 0)
+    assert_receive {:firmboot_outcome, ^token, :activated, 4, @digest}
   end
 
   test "trace 5a: prepared before the deadline activates, receipt pins digest" do
-    pid = runner(timeout_ms: 5_000)
+    pid = prime(runner(timeout_ms: 5_000))
     assert {:ok, token} = Live.update_attested(pid, change(), receipt())
     await_state(pid, &(&1.attempt != nil and &1.attempt.phase == :ready))
-    assert {:ok, %{active_after: :v1}} = Live.sample(pid, 1, 0)
-    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 2, 0)
-    assert_receive {:firmboot_outcome, ^token, :activated, 2, @digest}
+    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 4, 0)
+    assert_receive {:firmboot_outcome, ^token, :activated, 4, @digest}
   end
 
   test "trace 5b: prepared dequeued after the deadline loses, receipt pins digest" do
@@ -174,19 +179,24 @@ defmodule Firmboot.BridgeBindingTest do
   end
 
   test "trace 6: guardian survivor is reaped before ready, digest does not bypass cessation" do
-    pid = runner()
+    pid = prime(runner())
     parent = self()
 
     prepare = fn ->
+      worker = self()
+
       spawn(fn ->
         send(parent, {:survivor, self()})
+        send(worker, :survivor_started)
 
         receive do
           :never -> :ok
         end
       end)
 
-      :ok
+      receive do
+        :survivor_started -> :ok
+      end
     end
 
     assert {:ok, token} = Live.update_attested(pid, change(), receipt(), prepare)
@@ -194,21 +204,19 @@ defmodule Firmboot.BridgeBindingTest do
     monitor = Process.monitor(survivor)
     await_state(pid, &(&1.attempt != nil and &1.attempt.phase == :ready))
     assert_receive {:DOWN, ^monitor, :process, ^survivor, _reason}, 1_000
-    assert {:ok, %{active_after: :v1}} = Live.sample(pid, 1, 0)
-    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 2, 0)
-    assert_receive {:firmboot_outcome, ^token, :activated, 2, @digest}
+    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 4, 0)
+    assert_receive {:firmboot_outcome, ^token, :activated, 4, @digest}
   end
 
   test "trace 7: duplicate prepared after ready does not rewind, exactly one receipt" do
-    pid = runner()
+    pid = prime(runner())
     assert {:ok, token} = Live.update_attested(pid, change(), receipt())
     await_state(pid, &(&1.attempt != nil and &1.attempt.phase == :ready))
     send(pid, {:firmboot_prepared, token, @digest, :ok})
     send(pid, {:firmboot_prepared, token, @other_digest, :ok})
     assert %{attempt: %{phase: :ready}} = Live.status(pid)
-    assert {:ok, %{active_after: :v1}} = Live.sample(pid, 1, 0)
-    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 2, 0)
-    assert_receive {:firmboot_outcome, ^token, :activated, 2, @digest}
+    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 4, 0)
+    assert_receive {:firmboot_outcome, ^token, :activated, 4, @digest}
     refute_receive {:firmboot_outcome, ^token, _outcome, _seq, _digest}, 50
   end
 
