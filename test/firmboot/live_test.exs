@@ -284,5 +284,36 @@ defmodule Firmboot.LiveTest do
     refute Map.has_key?(status.attempt, :monitor)
     refute Map.has_key?(status.attempt, :timer)
     refute Map.has_key?(status.attempt, :staged)
+    refute Map.has_key?(status.attempt, :notify)
+  end
+
+  test "the update caller receives an outcome receipt when the attempt activates" do
+    pid = runner()
+    assert {:ok, token} = Live.update(pid, change(), blocked(self()))
+    assert_receive {:worker_started, worker}
+
+    for {value, seq} <- Enum.with_index([1, 1, 0, 1], 1),
+        do: assert({:ok, _} = Live.sample(pid, seq, value))
+
+    send(worker, :release)
+    await_state(pid, &(&1.attempt != nil and &1.attempt.phase == :ready))
+    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 5, 1)
+    assert_receive {:firmboot_outcome, ^token, :activated, 5}
+  end
+
+  test "a failed preparation delivers exactly one outcome receipt to the caller" do
+    pid = runner()
+    assert {:ok, token} = Live.update(pid, change(), fn -> raise "injected fault" end)
+    assert_receive {:firmboot_outcome, ^token, :preparation_failed, 0}
+    refute_receive {:firmboot_outcome, ^token, _outcome, _after_seq}, 50
+    assert %{attempt: nil, last_outcome: %{outcome: :preparation_failed}} = Live.status(pid)
+  end
+
+  test "cancelling delivers a cancelled outcome receipt pinned to the attempt token" do
+    pid = runner()
+    assert {:ok, token} = Live.update(pid, change(), blocked(self()))
+    assert_receive {:worker_started, _worker}
+    assert :ok == Live.cancel(pid, token)
+    assert_receive {:firmboot_outcome, ^token, :cancelled, 0}
   end
 end
