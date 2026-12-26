@@ -316,4 +316,28 @@ defmodule Firmboot.LiveTest do
     assert :ok == Live.cancel(pid, token)
     assert_receive {:firmboot_outcome, ^token, :cancelled, 0}
   end
+
+  test "a forged DOWN with the monitor but wrong worker pid cannot retire the attempt" do
+    pid = runner()
+    assert {:ok, token} = Live.update(pid, change(), blocked(self()))
+    assert_receive {:worker_started, worker}
+    # Test-only state access to obtain the monitor capability; status/1
+    # deliberately does not expose it.
+    %{attempt: %{monitor: monitor, worker: ^worker}} = :sys.get_state(pid)
+
+    send(pid, {:DOWN, monitor, :process, self(), :normal})
+
+    # Attempt survives, worker still owned and alive, successor still busy,
+    # and no outcome receipt was emitted for the forgery.
+    assert %{attempt: %{phase: :preparing}} = Live.status(pid)
+    assert Process.alive?(worker)
+    assert {:error, :busy} = Live.update(pid, change(), blocked(self()))
+    refute_receive {:firmboot_outcome, ^token, _outcome, _after_seq}, 50
+
+    # The genuine path still works: cancel retires and kills the worker.
+    assert :ok == Live.cancel(pid, token)
+    assert_receive {:firmboot_outcome, ^token, :cancelled, 0}
+    await_state(pid, &(&1.attempt == nil and &1.retiring == nil))
+    refute Process.alive?(worker)
+  end
 end

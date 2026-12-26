@@ -19,6 +19,23 @@ defmodule Firmboot.Live do
   redacted view deliberately cannot distinguish the outcome branches. Like the
   other token-fenced messages, a receipt is only as trustworthy as token
   secrecy: mailbox senders are not authenticated.
+
+  Capabilities, named: the attempt token, the worker monitor reference and
+  the worker pid are capabilities. `status/1` exposes none of them. A
+  `DOWN` is accepted only when monitor and worker pid both match the
+  attempt (or the retiring slot); a forged `DOWN` carrying a leaked
+  monitor but the wrong pid is ignored like any stale message. Forgery
+  with both monitor and pid leaked remains possible, because Erlang
+  messages carry no authenticated sender: capability secrecy, not sender
+  authentication, is the assumption, and the models must name it as such.
+
+  Deadline policy: the wall deadline is judged at dequeue, not at send.
+  A prepared message sent before the deadline but dequeued at or after it
+  loses to `wall_timeout`; a sample dequeued first expires the attempt
+  before ticking. Cross-sender mailbox order is not guaranteed, so at
+  the deadline both resolutions, activated and wall_timeout, are
+  legitimate nondeterministic outcomes. The abstract contract must allow
+  both; the outcome receipt pins which one happened.
   """
   use GenServer
   alias Firmboot.{Model, Update}
@@ -169,9 +186,12 @@ defmodule Firmboot.Live do
   def handle_info({:firmboot_timeout, token}, %{attempt: %{token: token}} = state),
     do: {:noreply, retire(state, :wall_timeout)}
 
+  # Both monitor and worker pid must match: a forged DOWN with a leaked
+  # monitor but wrong pid falls through to the catch-all and changes
+  # nothing, so the real worker handle is never discarded while it runs.
   def handle_info(
-        {:DOWN, monitor, :process, _worker, reason},
-        %{attempt: %{monitor: monitor} = attempt} = state
+        {:DOWN, monitor, :process, worker, reason},
+        %{attempt: %{monitor: monitor, worker: worker} = attempt} = state
       ) do
     if reason == :normal and attempt.phase == :ready do
       {:noreply, %{state | attempt: %{attempt | worker: nil, monitor: nil}}}
