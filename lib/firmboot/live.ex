@@ -51,7 +51,28 @@ defmodule Firmboot.Live do
   end
 
   @impl true
-  def handle_call(:status, _from, state), do: {:reply, state, state}
+  def handle_call(:status, _from, state), do: {:reply, public_status(state), state}
+
+  # Status is diagnostic, not a capability channel: the attempt token is the
+  # fencing credential for prepared/timeout/cancel messages, so it (and the
+  # worker/monitor/timer handles) must not be learnable by any pid holder.
+  # The update caller still receives the token from update/3 for cancel/2.
+  defp public_status(state) do
+    %{
+      state
+      | attempt:
+          if(state.attempt,
+            do: Map.take(state.attempt, [:phase, :remaining, :deadline_ms]),
+            else: nil
+          ),
+        retiring: if(state.retiring, do: :retiring, else: nil),
+        last_outcome:
+          if(state.last_outcome,
+            do: Map.take(state.last_outcome, [:outcome, :after_seq]),
+            else: nil
+          )
+    }
+  end
 
   def handle_call({:sample, seq, value}, _from, state) do
     state = expire_if_due(state)
