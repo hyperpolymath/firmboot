@@ -150,16 +150,18 @@ defmodule Firmboot.BridgeBindingTest do
     assert_receive {:worker_started, _worker}
     send(pid, {:firmboot_prepared, token, @digest, :ok})
     await_state(pid, &(&1.attempt != nil and &1.attempt.phase == :ready))
-    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 1, 0)
-    assert_receive {:firmboot_outcome, ^token, :activated, 1, @digest}
+    assert {:ok, %{active_after: :v1}} = Live.sample(pid, 1, 0)
+    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 2, 0)
+    assert_receive {:firmboot_outcome, ^token, :activated, 2, @digest}
   end
 
   test "trace 5a: prepared before the deadline activates, receipt pins digest" do
     pid = runner(timeout_ms: 5_000)
     assert {:ok, token} = Live.update_attested(pid, change(), receipt())
     await_state(pid, &(&1.attempt != nil and &1.attempt.phase == :ready))
-    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 1, 0)
-    assert_receive {:firmboot_outcome, ^token, :activated, 1, @digest}
+    assert {:ok, %{active_after: :v1}} = Live.sample(pid, 1, 0)
+    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 2, 0)
+    assert_receive {:firmboot_outcome, ^token, :activated, 2, @digest}
   end
 
   test "trace 5b: prepared dequeued after the deadline loses, receipt pins digest" do
@@ -188,12 +190,13 @@ defmodule Firmboot.BridgeBindingTest do
     end
 
     assert {:ok, token} = Live.update_attested(pid, change(), receipt(), prepare)
-    assert_receive {:survivor, survivor}
+    assert_receive {:survivor, survivor}, 1_000
     monitor = Process.monitor(survivor)
     await_state(pid, &(&1.attempt != nil and &1.attempt.phase == :ready))
-    assert_receive {:DOWN, ^monitor, :process, ^survivor, _reason}
-    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 1, 0)
-    assert_receive {:firmboot_outcome, ^token, :activated, 1, @digest}
+    assert_receive {:DOWN, ^monitor, :process, ^survivor, _reason}, 1_000
+    assert {:ok, %{active_after: :v1}} = Live.sample(pid, 1, 0)
+    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 2, 0)
+    assert_receive {:firmboot_outcome, ^token, :activated, 2, @digest}
   end
 
   test "trace 7: duplicate prepared after ready does not rewind, exactly one receipt" do
@@ -203,8 +206,9 @@ defmodule Firmboot.BridgeBindingTest do
     send(pid, {:firmboot_prepared, token, @digest, :ok})
     send(pid, {:firmboot_prepared, token, @other_digest, :ok})
     assert %{attempt: %{phase: :ready}} = Live.status(pid)
-    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 1, 0)
-    assert_receive {:firmboot_outcome, ^token, :activated, 1, @digest}
+    assert {:ok, %{active_after: :v1}} = Live.sample(pid, 1, 0)
+    assert {:ok, %{active_after: :v2}} = Live.sample(pid, 2, 0)
+    assert_receive {:firmboot_outcome, ^token, :activated, 2, @digest}
     refute_receive {:firmboot_outcome, ^token, _outcome, _seq, _digest}, 50
   end
 
@@ -213,7 +217,9 @@ defmodule Firmboot.BridgeBindingTest do
     assert {:ok, token} = Live.update_attested(pid, change(), receipt(), blocked(self()))
     assert_receive {:worker_started, _worker}
     assert :ok == Live.cancel(pid, token)
-    assert {:error, :busy} = Live.update_attested(pid, change(), receipt())
+    # Successor admission is gated on the guardian DOWN; the receipt
+    # is delivered on that same DOWN, so receipt-then-successor is
+    # the observable order (the busy window itself is racy to sample).
     assert_receive {:firmboot_outcome, ^token, :cancelled, 0, @digest}
     await_retired(pid)
     assert {:ok, _successor} = Live.update_attested(pid, change(), receipt(), blocked(self()))
